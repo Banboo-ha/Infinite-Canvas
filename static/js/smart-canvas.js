@@ -11498,7 +11498,10 @@ async function generateUrlsForCurrentSettings(node, prompt, refs, runSettings=se
         const taskResult = await runApiGeneration(prompt, refs, activeSettings);
         const taskIds = Array.isArray(taskResult?.taskIds) ? taskResult.taskIds : [];
         if(taskIds.length){
-            const settled = await Promise.all(taskIds.map(taskId => pollSmartCanvasTask(taskId)));
+            const settled = await Promise.all(taskIds.map(taskId => {
+                const task = (taskResult.tasks || []).find(item => item.task_id === taskId) || {};
+                return pollSmartCanvasTask(taskId, task);
+            }));
             const urls = settled.flatMap(result => resultMediaUrls(result?.images || result)).filter(Boolean);
             return {urls, kind:mediaKindForUrls(urls, 'image')};
         }
@@ -11743,7 +11746,17 @@ async function runLoopRoundIntoSlot(loopNode, rootNode, outputSlot, loopIndex, c
                 delete history.h;
                 outputSlot.images = [];
             }
-            outputSlot.pendingTasks = taskIds.map(taskId => ({taskId, kind:'image', providerId:taskResult.providerId, model:taskResult.model}));
+            outputSlot.pendingTasks = taskIds.map(taskId => {
+                const task = (taskResult.tasks || []).find(item => item.task_id === taskId) || {};
+                return {
+                    taskId,
+                    kind:'image',
+                    providerId:taskResult.providerId,
+                    model:taskResult.model,
+                    deadlineAt:Number(task.deadline_at || 0) * 1000,
+                    timeoutSeconds:Number(task.timeout_seconds || 0)
+                };
+            });
             outputSlot.pending = Math.max(taskIds.length, Number(outputSlot.pending || 0) || taskIds.length);
             outputSlot.running = false;
             render();
@@ -12184,7 +12197,17 @@ async function runGeneration(){
         if(isApiLikeEngine(settings.engine)){
             const taskIds = Array.isArray(outImages?.taskIds) ? outImages.taskIds : [];
             if(!taskIds.length) throw new Error(tr('smart.errRunFailed'));
-            pendingNode.pendingTasks = taskIds.map(taskId => ({taskId, kind:'image', providerId:outImages.providerId, model:outImages.model}));
+            pendingNode.pendingTasks = taskIds.map(taskId => {
+                const task = (outImages.tasks || []).find(item => item.task_id === taskId) || {};
+                return {
+                    taskId,
+                    kind:'image',
+                    providerId:outImages.providerId,
+                    model:outImages.model,
+                    deadlineAt:Number(task.deadline_at || 0) * 1000,
+                    timeoutSeconds:Number(task.timeout_seconds || 0)
+                };
+            });
             pendingNode.pending = Math.max(taskIds.length, Number(pendingNode.pending || 0) || taskIds.length);
             pendingNode.runStartedAt = nowMs();
             pendingNode.runTimerHidden = false;
@@ -12307,7 +12330,7 @@ async function runApiGeneration(prompt, refs, runSettings=settings){
         if(!r.ok) throw new Error(await r.text());
         return r.json();
     })));
-    return {taskIds:tasks.map(task => task.task_id).filter(Boolean), count, providerId:payload.provider_id, model:payload.model};
+    return {tasks, taskIds:tasks.map(task => task.task_id).filter(Boolean), count, providerId:payload.provider_id, model:payload.model};
 }
 async function runRunningHubGeneration(prompt, refs, runSettings=settings){
     const ref = selectedRunningHubRef(runSettings);
@@ -12810,9 +12833,28 @@ function resumeJimengPendingNodes(){
         startJimengPoll(n);
     });
 }
-async function pollSmartCanvasTask(taskId){
+const SMART_IMAGE_TASK_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000;
+function smartImageTaskDeadlineMs(task={}, options={}){
+    const serverDeadline = Number(task?.deadline_at || 0);
+    if(serverDeadline > 0) return serverDeadline * 1000;
+    const savedDeadline = Number(options?.deadlineAt || 0);
+    if(savedDeadline > 0) return savedDeadline;
+    const timeoutSeconds = Number(task?.timeout_seconds || options?.timeoutSeconds || 0);
+    const startedAt = Number(options?.startedAt || nowMs());
+    return startedAt + (timeoutSeconds > 0 ? timeoutSeconds * 1000 : SMART_IMAGE_TASK_FALLBACK_TIMEOUT_MS);
+}
+function smartImageTaskTimeoutMessage(task={}, options={}){
+    const timeoutSeconds = Math.max(1, Math.round(Number(
+        task?.timeout_seconds || options?.timeoutSeconds || 0
+    ) || SMART_IMAGE_TASK_FALLBACK_TIMEOUT_MS / 1000));
+    return langIsEn()
+        ? `Image generation timed out after ${timeoutSeconds} seconds. The upstream service may have failed without closing the connection.`
+        : `图像生成超时（超过 ${timeoutSeconds} 秒）。上游可能已经失败但没有正确结束连接，请检查渠道后台后重试。`;
+}
+async function pollSmartCanvasTask(taskId, options={}){
     if(!taskId) throw new Error(tr('smart.errRunFailed'));
     if(activeSmartTaskPolls.has(taskId)) return activeSmartTaskPolls.get(taskId);
+    const startedAt = Number(options?.startedAt || nowMs());
     const promise = (async () => {
         for(let i = 0; i < 900; i++){
             await new Promise(resolve => setTimeout(resolve, 2000));
@@ -12826,6 +12868,9 @@ async function pollSmartCanvasTask(taskId){
                 const recoverTaskId = task.upstream_task_id || extractUpstreamTaskId(task.error || '');
                 if(recoverTaskId) throw new ImageTaskRecoverSignal({taskId, recoverTaskId, providerId:task.provider_id, kind:'image', message:task.error || tr('smart.errRunFailed')});
                 throw new Error(task.error || tr('smart.errRunFailed'));
+            }
+            if(nowMs() >= smartImageTaskDeadlineMs(task, {...options, startedAt})){
+                throw new Error(smartImageTaskTimeoutMessage(task, options));
             }
         }
         throw new Error(tr('smart.errRunTimeout'));
@@ -12872,7 +12917,7 @@ async function resumeSmartPendingNode(node){
     await Promise.all(tasks.map(async task => {
         if(task.failed && task.recoverTaskId) return;
         try {
-            const result = await pollSmartCanvasTask(task.taskId);
+            const result = await pollSmartCanvasTask(task.taskId, task);
             finalizeSmartPendingTask(node, task.taskId, result?.images || [], task.kind || 'image');
             render();
             scheduleSave();

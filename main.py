@@ -490,6 +490,9 @@ MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "30"))
 AI_REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "1800"))
 IMAGE_POLL_INTERVAL = float(os.getenv("IMAGE_POLL_INTERVAL", "2"))
 IMAGE_TASK_TIMEOUT = float(os.getenv("IMAGE_TASK_TIMEOUT", str(AI_REQUEST_TIMEOUT)))
+CANVAS_IMAGE_TASK_TIMEOUT = float(os.getenv("CANVAS_IMAGE_TASK_TIMEOUT", str(IMAGE_TASK_TIMEOUT)))
+YULI_IMAGE_REQUEST_TIMEOUT = float(os.getenv("YULI_IMAGE_REQUEST_TIMEOUT", "180"))
+YULI_CANVAS_IMAGE_TASK_TIMEOUT = float(os.getenv("YULI_CANVAS_IMAGE_TASK_TIMEOUT", "240"))
 COMFYUI_HISTORY_TIMEOUT = int(float(os.getenv("COMFYUI_HISTORY_TIMEOUT", "1800")))
 APIMART_IMAGE_TASK_TIMEOUT = float(os.getenv("APIMART_IMAGE_TASK_TIMEOUT", "1800"))
 APIMART_IMAGE_POLL_INTERVAL = float(os.getenv("APIMART_IMAGE_POLL_INTERVAL", "5"))
@@ -3583,6 +3586,11 @@ def is_yuli_provider(provider):
     # 与通用 OpenAI /v1/videos/generations 不同，需单独识别。
     base_url = str((provider or {}).get("base_url") or "").lower()
     return "yuli.host" in base_url
+
+def canvas_image_task_timeout_for_provider(provider):
+    if is_yuli_provider(provider):
+        return max(30.0, YULI_CANVAS_IMAGE_TASK_TIMEOUT)
+    return max(30.0, CANVAS_IMAGE_TASK_TIMEOUT)
 
 def is_agnes_provider(provider, model=""):
     base_url = str((provider or {}).get("base_url") or "").lower()
@@ -7760,7 +7768,17 @@ async def generate_ai_image(prompt, size, quality, model, reference_images=None,
     mask_refs = [ref for ref in refs if str(ref.get("role") or "").strip().lower() == "mask" or str(ref.get("name") or "").lower().endswith("_mask.png")]
     image_refs = [ref for ref in refs if ref not in mask_refs]
     image_request_mode = effective_image_request_mode(provider, model)
-    request_timeout = httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0) if (is_gpt2 or is_apimart or image_request_mode == "openai-json") else AI_REQUEST_TIMEOUT
+    if is_yuli_provider(provider):
+        request_timeout = httpx.Timeout(
+            connect=20.0,
+            read=max(30.0, YULI_IMAGE_REQUEST_TIMEOUT),
+            write=120.0,
+            pool=20.0,
+        )
+    elif is_gpt2 or is_apimart or image_request_mode == "openai-json":
+        request_timeout = httpx.Timeout(connect=20.0, read=1800.0, write=120.0, pool=20.0)
+    else:
+        request_timeout = AI_REQUEST_TIMEOUT
     async with httpx.AsyncClient(timeout=request_timeout) as client:
         response = None
         async def post_openai_edits(edit_files=None):
@@ -9869,6 +9887,16 @@ async def build_online_image_result(payload: OnlineImageRequest):
         friendly = friendly_image_error_detail(text, payload.size, model)
         detail = friendly or f"上游生图接口错误：{text[:300]}"
         raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
+    except httpx.TimeoutException as exc:
+        log_net_error(f"生图请求超时 provider={provider.get('id')} model={model}", exc)
+        timeout_seconds = YULI_IMAGE_REQUEST_TIMEOUT if is_yuli_provider(provider) else AI_REQUEST_TIMEOUT
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"{provider.get('name') or provider['id']} 生图请求超时（超过 {int(timeout_seconds)} 秒）。"
+                "上游可能已经失败但没有正确结束连接，请检查渠道后台后重试。"
+            ),
+        ) from exc
     except httpx.HTTPError as exc:
         log_net_error(f"生图 网络/TLS错误 provider={provider.get('id')} model={model}", exc)
         raise HTTPException(status_code=502, detail=f"请求上游生图接口失败：{exc}") from exc
@@ -9966,13 +9994,34 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
         if task_id in CANVAS_TASKS:
             CANVAS_TASKS[task_id]["status"] = "running"
             CANVAS_TASKS[task_id]["updated_at"] = time.time()
+            timeout_seconds = float(CANVAS_TASKS[task_id].get("timeout_seconds") or CANVAS_IMAGE_TASK_TIMEOUT)
+        else:
+            timeout_seconds = CANVAS_IMAGE_TASK_TIMEOUT
     try:
-        result = await build_online_image_result(payload)
+        result = await asyncio.wait_for(
+            build_online_image_result(payload),
+            timeout=max(30.0, timeout_seconds),
+        )
         with CANVAS_TASK_LOCK:
-            CANVAS_TASKS[task_id].update({
+            task = CANVAS_TASKS.get(task_id)
+            if not task or (task.get("status") == "failed" and task.get("status_code") == 504):
+                return
+            task.update({
                 "status": "succeeded",
                 "result": result,
                 "error": "",
+                "updated_at": time.time(),
+            })
+    except asyncio.TimeoutError:
+        detail = (
+            f"图像生成超时（超过 {int(timeout_seconds)} 秒）。"
+            "上游可能已经失败但没有正确结束连接，请检查渠道后台后重试。"
+        )
+        with CANVAS_TASK_LOCK:
+            CANVAS_TASKS[task_id].update({
+                "status": "failed",
+                "error": detail,
+                "status_code": 504,
                 "updated_at": time.time(),
             })
     except JimengPendingError as exc:
@@ -10005,25 +10054,53 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
 @app.post("/api/canvas-image-tasks")
 async def create_canvas_image_task(payload: OnlineImageRequest):
     task_id = f"canvas_img_{uuid.uuid4().hex}"
+    provider = get_api_provider(payload.provider_id)
+    timeout_seconds = canvas_image_task_timeout_for_provider(provider)
+    created_at = time.time()
+    deadline_at = created_at + timeout_seconds
     with CANVAS_TASK_LOCK:
         CANVAS_TASKS[task_id] = {
             "id": task_id,
             "type": "online-image",
             "status": "queued",
-            "created_at": time.time(),
-            "updated_at": time.time(),
+            "created_at": created_at,
+            "updated_at": created_at,
+            "timeout_seconds": timeout_seconds,
+            "deadline_at": deadline_at,
             "result": None,
             "error": "",
             "provider_id": payload.provider_id,
             "model": payload.model,
         }
     asyncio.create_task(run_canvas_image_task(task_id, payload))
-    return {"task_id": task_id, "status": "queued"}
+    return {
+        "task_id": task_id,
+        "status": "queued",
+        "timeout_seconds": timeout_seconds,
+        "deadline_at": deadline_at,
+    }
 
 @app.get("/api/canvas-image-tasks/{task_id}")
 async def get_canvas_image_task(task_id: str):
     with CANVAS_TASK_LOCK:
-        task = dict(CANVAS_TASKS.get(task_id) or {})
+        stored_task = CANVAS_TASKS.get(task_id)
+        if (
+            stored_task
+            and stored_task.get("status") in {"queued", "running"}
+            and float(stored_task.get("deadline_at") or 0) > 0
+            and time.time() >= float(stored_task["deadline_at"])
+        ):
+            timeout_seconds = float(stored_task.get("timeout_seconds") or CANVAS_IMAGE_TASK_TIMEOUT)
+            stored_task.update({
+                "status": "failed",
+                "error": (
+                    f"图像生成超时（超过 {int(timeout_seconds)} 秒）。"
+                    "上游可能已经失败但没有正确结束连接，请检查渠道后台后重试。"
+                ),
+                "status_code": 504,
+                "updated_at": time.time(),
+            })
+        task = dict(stored_task or {})
     if not task:
         raise HTTPException(status_code=404, detail="画布任务不存在，可能服务已重启或任务已过期")
     return task

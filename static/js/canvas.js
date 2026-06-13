@@ -9662,7 +9662,12 @@ async function runGenerator(genId, opts={}){
         if(!out){
             let outputs = [];
             for(const task of taskInfos){
-                const result = await waitCanvasImageTaskResult(task.task_id, {cascadeTargetId});
+                const result = await waitCanvasImageTaskResult(task.task_id, {
+                    cascadeTargetId,
+                    deadlineAt:Number(task.deadline_at || 0) * 1000,
+                    timeoutSeconds:Number(task.timeout_seconds || 0),
+                    startedAt
+                });
                 outputs.push(...(result.images || []));
                 run.request = requestMetaFromResult(result);
             }
@@ -9682,6 +9687,8 @@ async function runGenerator(genId, opts={}){
             ...taskInfos.map((task, index) => makePendingForRun(pendingIds[index], run, gen, {refs, requestSize:payload.size, cascadeTargetId}, {
                 canvasTaskId:task.task_id,
                 canvasTaskType:'online-image',
+                canvasTaskDeadlineAt:Number(task.deadline_at || 0) * 1000,
+                canvasTaskTimeoutSeconds:Number(task.timeout_seconds || 0),
                 providerId:payload.provider_id,
                 model:payload.model,
                 appendGenerated:Boolean(opts.cascade)
@@ -11581,6 +11588,24 @@ async function queryRecoverPendingOutput(pendingId){
     }
 }
 function sleep(ms){ return new Promise(resolve => setTimeout(resolve, ms)); }
+const CANVAS_IMAGE_TASK_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000;
+function canvasImageTaskDeadlineMs(task={}, pending=null, options={}){
+    const serverDeadline = Number(task?.deadline_at || 0);
+    if(serverDeadline > 0) return serverDeadline * 1000;
+    const savedDeadline = Number(options?.deadlineAt || pending?.canvasTaskDeadlineAt || 0);
+    if(savedDeadline > 0) return savedDeadline;
+    const timeoutSeconds = Number(task?.timeout_seconds || options?.timeoutSeconds || pending?.canvasTaskTimeoutSeconds || 0);
+    const startedAt = Number(options?.startedAt || pending?.startedAt || nowMs());
+    return startedAt + (timeoutSeconds > 0 ? timeoutSeconds * 1000 : CANVAS_IMAGE_TASK_FALLBACK_TIMEOUT_MS);
+}
+function canvasImageTaskTimeoutMessage(task={}, pending=null, options={}){
+    const timeoutSeconds = Math.max(1, Math.round(Number(
+        task?.timeout_seconds || options?.timeoutSeconds || pending?.canvasTaskTimeoutSeconds || 0
+    ) || CANVAS_IMAGE_TASK_FALLBACK_TIMEOUT_MS / 1000));
+    return langIsEn()
+        ? `Image generation timed out after ${timeoutSeconds} seconds. The upstream service may have failed without closing the connection.`
+        : `图像生成超时（超过 ${timeoutSeconds} 秒）。上游可能已经失败但没有正确结束连接，请检查渠道后台后重试。`;
+}
 async function pollCanvasImageTask(taskId, options={}){
     if(!taskId) return 'failed';
     if(activeCanvasTaskPolls.has(taskId)) return 'running';
@@ -11603,6 +11628,10 @@ async function pollCanvasImageTask(taskId, options={}){
             }
             if(data.status === 'failed'){
                 failCanvasImageTask(taskId, data.error || tr('canvas.generationFailed'), data);
+                return 'failed';
+            }
+            if(nowMs() >= canvasImageTaskDeadlineMs(data, found.pending, options)){
+                failCanvasImageTask(taskId, canvasImageTaskTimeoutMessage(data, found.pending, options), data);
                 return 'failed';
             }
             await sleep(1800);
@@ -11629,6 +11658,9 @@ async function waitCanvasImageTaskResult(taskId, options={}){
         const data = await res.json();
         if(data.status === 'succeeded') return data.result || {};
         if(data.status === 'failed') throw new Error(data.error || tr('canvas.generationFailed'));
+        if(nowMs() >= canvasImageTaskDeadlineMs(data, null, options)){
+            throw new Error(canvasImageTaskTimeoutMessage(data, null, options));
+        }
         await sleep(1800);
     }
 }
