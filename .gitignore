@@ -1,0 +1,48 @@
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local build and temporary files
+.artifacts/
+logs/
+*.log
+*.pid
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Secrets and machine-specific configuration
+.env
+.env.*
+!.env.example
+API/*
+!API/.env.example
+!API/.gitkeep
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+credentials*
+secrets*
+
+# Local runtime state and generated media
+assets/
+data/
+output/
+history.json
+global_config.json
+*.db
+*.sqlite
+*.sqlite3
+
+# Bundled Windows runtime is not needed for server deployments
+python/
+packages/
