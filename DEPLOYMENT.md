@@ -6,7 +6,7 @@ state, generated media, canvas data, logs, and local Python environments.
 ## Install
 
 ```bash
-git clone <private-repository-url> infinite-canvas
+git clone <repository-url> infinite-canvas
 cd infinite-canvas
 
 python3 -m venv .venv
